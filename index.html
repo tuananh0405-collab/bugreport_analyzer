@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description"
+    content="AAOS Log Triage Dashboard — Automated Android Automotive log analysis and issue detection" />
+  <title>AAOS Log Triage | Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet" />
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+
+<body>
+  <div id="app">
+    <!-- Header -->
+    <header class="header">
+      <div class="header__brand">
+        <div class="header__logo">
+          <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
+            <rect width="32" height="32" rx="8" fill="url(#logo-gradient)" />
+            <path d="M8 22L16 10L24 22H8Z" fill="white" opacity="0.9" />
+            <defs>
+              <linearGradient id="logo-gradient" x1="0" y1="0" x2="32" y2="32">
+                <stop stop-color="#6366F1" />
+                <stop offset="1" stop-color="#8B5CF6" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <div>
+          <h1 class="header__title">AAOS Log Triage</h1>
+          <p class="header__subtitle">Android Automotive Log Analysis</p>
+        </div>
+      </div>
+      <div class="header__actions" id="header-actions" style="display: none;">
+        <button class="btn btn--ghost" id="btn-new-upload">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <path
+              d="M8 1a.5.5 0 0 1 .5.5v5h5a.5.5 0 0 1 0 1h-5v5a.5.5 0 0 1-1 0v-5h-5a.5.5 0 0 1 0-1h5v-5A.5.5 0 0 1 8 1z" />
+          </svg>
+          New Upload
+        </button>
+        <button class="btn btn--outline" id="btn-export-json">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <path
+              d="M4 1.5H3a2 2 0 0 0-2 2V13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V3.5a2 2 0 0 0-2-2h-1v1h1a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1h1v-1z" />
+            <path d="M9.5 1a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-3a.5.5 0 0 1-.5-.5v-1a.5.5 0 0 1 .5-.5h3z" />
+          </svg>
+          Export JSON
+        </button>
+        <button class="btn btn--outline" id="btn-export-md">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <path
+              d="M9.293 0H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V4.707A1 1 0 0 0 13.707 4L10 .293A1 1 0 0 0 9.293 0zM9.5 3.5v-2l3 3h-2a1 1 0 0 1-1-1z" />
+          </svg>
+          Export MD
+        </button>
+      </div>
+    </header>
+
+    <!-- Upload Zone -->
+    <section class="upload-section" id="upload-section">
+      <div class="upload-zone" id="upload-zone">
+        <div class="upload-zone__icon">
+          <svg width="64" height="64" viewBox="0 0 64 64" fill="none">
+            <circle cx="32" cy="32" r="30" stroke="currentColor" stroke-width="2" stroke-dasharray="6 4"
+              opacity="0.4" />
+            <path d="M32 20V44M24 28L32 20L40 28" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+              stroke-linejoin="round" />
+          </svg>
+        </div>
+        <h2 class="upload-zone__title">Drop your log file here</h2>
+        <p class="upload-zone__subtitle">or click to browse — supports <strong>logcat.txt</strong>,
+          <strong>bugreport</strong>, and plain text logs</p>
+        <input type="file" id="file-input" accept=".txt,.log,.text" hidden />
+      </div>
+    </section>
+
+    <!-- Section Picker (bugreport only, hidden by default) -->
+    <section class="section-picker-container" id="section-picker" style="display: none;">
+      <!-- Populated by section-picker.js -->
+    </section>
+
+    <!-- Dashboard (hidden until file processed) -->
+    <main class="dashboard" id="dashboard" style="display: none;">
+
+      <!-- Stats Bar -->
+      <section class="stats-bar" id="stats-bar">
+        <div class="stat-card">
+          <span class="stat-card__value" id="stat-total-lines">0</span>
+          <span class="stat-card__label">Total Lines</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-card__value" id="stat-parsed-lines">0</span>
+          <span class="stat-card__label">Parsed</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-card__value" id="stat-parse-rate">0%</span>
+          <span class="stat-card__label">Parse Rate</span>
+        </div>
+        <div class="stat-card stat-card--accent">
+          <span class="stat-card__value" id="stat-total-issues">0</span>
+          <span class="stat-card__label">Issues Found</span>
+        </div>
+      </section>
+
+      <!-- Severity Breakdown -->
+      <section class="severity-bar" id="severity-bar">
+        <div class="severity-pill severity-pill--critical">
+          <span class="severity-pill__dot"></span>
+          <span>Critical: <strong id="sev-critical">0</strong></span>
+        </div>
+        <div class="severity-pill severity-pill--high">
+          <span class="severity-pill__dot"></span>
+          <span>High: <strong id="sev-high">0</strong></span>
+        </div>
+        <div class="severity-pill severity-pill--medium">
+          <span class="severity-pill__dot"></span>
+          <span>Medium: <strong id="sev-medium">0</strong></span>
+        </div>
+        <div class="severity-pill severity-pill--low">
+          <span class="severity-pill__dot"></span>
+          <span>Low: <strong id="sev-low">0</strong></span>
+        </div>
+      </section>
+
+      <!-- Summary Panel -->
+      <section class="summary-panel" id="summary-panel">
+        <h2 class="panel-title">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
+            <path d="M10 2a8 8 0 1 0 0 16A8 8 0 0 0 10 2zm1 11H9v-2h2v2zm0-4H9V5h2v4z" />
+          </svg>
+          Summary
+        </h2>
+        <p class="summary-text" id="summary-text"></p>
+      </section>
+
+      <!-- Debug Assistant (bugreport only) -->
+      <section id="debug-assistant" style="display: none;">
+        <!-- Populated by debug-assistant.js -->
+      </section>
+
+      <!-- Issue List -->
+      <section class="issue-list-section">
+        <h2 class="panel-title">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
+            <path
+              d="M3 4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4zm0 5a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9zm1 4a1 1 0 0 0-1 1v2a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1H4z" />
+          </svg>
+          Detected Issues
+          <span class="issue-count-badge" id="issue-count-badge">0</span>
+        </h2>
+        <div class="issue-list" id="issue-list">
+          <!-- Issue cards injected here -->
+        </div>
+      </section>
+    </main>
+
+    <!-- Empty State (when no issues found) -->
+    <section class="empty-state" id="empty-state" style="display: none;">
+      <div class="empty-state__icon">
+        <svg width="80" height="80" viewBox="0 0 80 80" fill="none">
+          <circle cx="40" cy="40" r="36" stroke="currentColor" stroke-width="2" opacity="0.3" />
+          <path d="M28 40L36 48L52 32" stroke="#22C55E" stroke-width="3" stroke-linecap="round"
+            stroke-linejoin="round" />
+        </svg>
+      </div>
+      <h2 class="empty-state__title">No High-Confidence Issues Found</h2>
+      <p class="empty-state__text">The log appears clean or contains only informational messages.</p>
+    </section>
+
+    <!-- File Info Footer -->
+    <footer class="file-info" id="file-info" style="display: none;">
+      <span id="file-info-name"></span>
+      <span id="file-info-size"></span>
+      <span id="file-info-time"></span>
+    </footer>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+
+</html>
