@@ -2,14 +2,17 @@
  * Main Application — Orchestrator
  * 
  * Wires together: file upload → type detection → section picker (bugreport) → parser → detector → reporter → UI render → export
+ * 
+ * Uses streaming pipeline for large file support (~100MB).
  */
 
 import './style.css';
-import { parseLogFile, parseBugreportSections } from './engine/parser.js';
+import { parseLogFile, parseBugreportSections, parseLogFileStreaming } from './engine/parser.js';
 import { detectIssues } from './engine/detector.js';
 import { generateReport } from './engine/reporter.js';
 import { exportToJSON, exportToMarkdown } from './engine/exporter.js';
-import { detectFileType, buildSectionIndex, extractSectionContents } from './engine/bugreport-splitter.js';
+import { detectFileType, buildSectionIndexStreaming, extractSectionContentsStreaming } from './engine/bugreport-splitter.js';
+import { readFileHeader } from './engine/stream-reader.js';
 import { initUploadZone } from './ui/upload.js';
 import { renderDashboard } from './ui/dashboard.js';
 import { renderIssueList } from './ui/issue-list.js';
@@ -19,8 +22,18 @@ import { renderDebugAssistant } from './ui/debug-assistant.js';
 
 // Application state
 let currentReport = null;
-let currentRawText = null;
+let currentFile = null;       // Keep File reference (browser-managed, low memory)
 let currentSectionIndex = null;
+
+// Size threshold for streaming mode (5MB)
+const STREAMING_THRESHOLD = 5 * 1024 * 1024;
+
+/**
+ * Check if a file is large enough to use streaming mode.
+ */
+function shouldStream(file) {
+  return file.size > STREAMING_THRESHOLD;
+}
 
 /**
  * Process an uploaded file through the full pipeline.
@@ -39,12 +52,11 @@ async function processFile(file) {
   uploadZone.classList.add('upload-zone--processing');
 
   try {
-    // Read file content
-    const rawText = await readFileContent(file);
-    currentRawText = rawText;
+    currentFile = file;
 
-    // Step 1: Detect file type
-    const { type, metadata } = detectFileType(rawText);
+    // Step 1: Detect file type (read only the header, not the full file)
+    const headerText = await readFileHeader(file, 4096);
+    const { type, metadata } = detectFileType(headerText);
 
     if (type === 'bugreport') {
       // Bugreport flow: show section picker
@@ -57,27 +69,58 @@ async function processFile(file) {
       fileInfo.style.display = 'flex';
       renderFileInfo(file, null, metadata);
 
-      // Build section index (lightweight scan)
-      const { sections, totalLines } = buildSectionIndex(rawText);
+      // Show progress for section indexing
+      showProcessingOverlay('Scanning sections...', 0);
+
+      // Build section index (streaming — never loads full file)
+      const { sections } = await buildSectionIndexStreaming(file, (bytesRead, totalBytes) => {
+        const pct = Math.round((bytesRead / totalBytes) * 100);
+        updateProcessingOverlay('Scanning sections...', pct);
+      });
       currentSectionIndex = sections;
+
+      hideProcessingOverlay();
 
       // Render section picker
       renderSectionPicker(sections, metadata, (selectedSections) => {
-        analyzeBugreportSections(file, rawText, selectedSections, metadata);
+        analyzeBugreportSections(file, selectedSections, metadata);
       });
 
     } else {
-      // Plain logcat flow (original behavior)
-      const parseResult = parseLogFile(rawText);
-      const issues = detectIssues(parseResult.entries);
-      const report = generateReport(file.name, parseResult, issues, { fileType: 'logcat' });
-      currentReport = report;
+      // Plain logcat flow
+      if (shouldStream(file)) {
+        // Large file: streaming parse
+        showProcessingOverlay('Parsing log file...', 0);
 
-      showDashboard(file, report, parseResult.entries);
+        const parseResult = await parseLogFileStreaming(file, (bytesRead, totalBytes) => {
+          const pct = Math.round((bytesRead / totalBytes) * 100);
+          updateProcessingOverlay('Parsing log file...', pct);
+        });
+
+        updateProcessingOverlay('Detecting issues...', 100);
+        await yieldToUI();
+
+        const issues = detectIssues(parseResult.entries);
+        const report = generateReport(file.name, parseResult, issues, { fileType: 'logcat' });
+        currentReport = report;
+
+        hideProcessingOverlay();
+        showDashboard(file, report, parseResult.entries);
+      } else {
+        // Small file: use original in-memory pipeline (faster for small files)
+        const rawText = await readFileContent(file);
+        const parseResult = parseLogFile(rawText);
+        const issues = detectIssues(parseResult.entries);
+        const report = generateReport(file.name, parseResult, issues, { fileType: 'logcat' });
+        currentReport = report;
+
+        showDashboard(file, report, parseResult.entries);
+      }
     }
 
   } catch (err) {
     console.error('Processing error:', err);
+    hideProcessingOverlay();
     alert(`Error processing file: ${err.message}`);
     uploadZone.classList.remove('upload-zone--processing');
   }
@@ -86,26 +129,36 @@ async function processFile(file) {
 /**
  * Analyze selected bugreport sections.
  */
-async function analyzeBugreportSections(file, rawText, selectedSections, metadata) {
+async function analyzeBugreportSections(file, selectedSections, metadata) {
   const sectionPicker = document.getElementById('section-picker');
 
   // Show progress
   showParsingProgress(sectionPicker);
+  showProcessingOverlay('Extracting sections...', 0);
 
   // Use setTimeout to allow UI to update before heavy processing
-  await new Promise(resolve => setTimeout(resolve, 50));
+  await yieldToUI();
 
   try {
-    // Extract content from selected sections
-    const { sectionContents } = extractSectionContents(rawText, selectedSections, (current, total, name) => {
-      updateParsingProgress(current, total, name);
-    });
+    // Extract content from selected sections (streaming)
+    const { sectionContents } = await extractSectionContentsStreaming(
+      file,
+      selectedSections,
+      (current, total, name) => {
+        updateParsingProgress(current, total, name);
+        const pct = Math.round((current / total) * 100);
+        updateProcessingOverlay(`Extracting: ${name}`, pct);
+      }
+    );
 
-    // Small delay to show progress
-    await new Promise(resolve => setTimeout(resolve, 100));
+    updateProcessingOverlay('Parsing sections...', 100);
+    await yieldToUI();
 
     // Parse extracted sections
     const parseResult = parseBugreportSections(sectionContents);
+
+    updateProcessingOverlay('Detecting issues...', 100);
+    await yieldToUI();
 
     // Detect issues
     const issues = detectIssues(parseResult.entries);
@@ -119,12 +172,15 @@ async function analyzeBugreportSections(file, rawText, selectedSections, metadat
     });
     currentReport = report;
 
+    hideProcessingOverlay();
+
     // Hide section picker, show dashboard
     sectionPicker.style.display = 'none';
     showDashboard(file, report, parseResult.entries, true);
 
   } catch (err) {
     console.error('Analysis error:', err);
+    hideProcessingOverlay();
     alert(`Error analyzing sections: ${err.message}`);
     // Reset to section picker
     sectionPicker.style.display = 'block';
@@ -173,7 +229,7 @@ function showDashboard(file, report, entries, isBugreport = false) {
 }
 
 /**
- * Read file content as text.
+ * Read file content as text (for small files only).
  * @param {File} file 
  * @returns {Promise<string>}
  */
@@ -208,12 +264,49 @@ function formatFileSize(bytes) {
   return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
 }
 
+// ── Processing Overlay ─────────────────────────────────────────────────────
+
+function showProcessingOverlay(message, pct) {
+  const overlay = document.getElementById('processing-overlay');
+  if (!overlay) return;
+  overlay.style.display = 'flex';
+  const label = overlay.querySelector('.processing-overlay__label');
+  const bar = overlay.querySelector('.processing-overlay__bar-fill');
+  const pctEl = overlay.querySelector('.processing-overlay__pct');
+  if (label) label.textContent = message;
+  if (bar) bar.style.width = `${pct}%`;
+  if (pctEl) pctEl.textContent = `${pct}%`;
+}
+
+function updateProcessingOverlay(message, pct) {
+  const overlay = document.getElementById('processing-overlay');
+  if (!overlay || overlay.style.display === 'none') return;
+  const label = overlay.querySelector('.processing-overlay__label');
+  const bar = overlay.querySelector('.processing-overlay__bar-fill');
+  const pctEl = overlay.querySelector('.processing-overlay__pct');
+  if (label) label.textContent = message;
+  if (bar) bar.style.width = `${pct}%`;
+  if (pctEl) pctEl.textContent = `${pct}%`;
+}
+
+function hideProcessingOverlay() {
+  const overlay = document.getElementById('processing-overlay');
+  if (overlay) overlay.style.display = 'none';
+}
+
+/**
+ * Yield control to the event loop so the UI can update.
+ */
+function yieldToUI() {
+  return new Promise(resolve => setTimeout(resolve, 50));
+}
+
 /**
  * Reset to upload state.
  */
 function resetToUpload() {
   currentReport = null;
-  currentRawText = null;
+  currentFile = null;
   currentSectionIndex = null;
 
   document.getElementById('upload-section').style.display = 'flex';
@@ -225,6 +318,7 @@ function resetToUpload() {
   document.getElementById('debug-assistant').style.display = 'none';
   document.getElementById('upload-zone').classList.remove('upload-zone--processing');
   document.querySelector('.issue-list-section').style.display = '';
+  hideProcessingOverlay();
 
   // Reset file input
   const fileInput = document.getElementById('file-input');

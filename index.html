@@ -76,7 +76,7 @@
         </div>
         <h2 class="upload-zone__title">Drop your log file here</h2>
         <p class="upload-zone__subtitle">or click to browse — supports <strong>logcat.txt</strong>,
-          <strong>bugreport</strong>, and plain text logs</p>
+          <strong>bugreport</strong>, and plain text logs <em>(up to 100MB+)</em></p>
         <input type="file" id="file-input" accept=".txt,.log,.text" hidden />
       </div>
     </section>
@@ -180,6 +180,18 @@
       <span id="file-info-size"></span>
       <span id="file-info-time"></span>
     </footer>
+
+    <!-- Processing Overlay (shown during large file analysis) -->
+    <div class="processing-overlay" id="processing-overlay" style="display: none;">
+      <div class="processing-overlay__card">
+        <div class="processing-overlay__spinner"></div>
+        <p class="processing-overlay__label">Processing...</p>
+        <div class="processing-overlay__bar">
+          <div class="processing-overlay__bar-fill" style="width: 0%;"></div>
+        </div>
+        <span class="processing-overlay__pct">0%</span>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/src/main.js"></script>

@@ -4,7 +4,11 @@
  * Detects file type (plain logcat vs full bugreport) and splits bugreport
  * into an indexed table of contents (TOC) of sections without loading content.
  * Users choose which sections to parse, avoiding full-file processing.
+ * 
+ * Supports both in-memory (legacy) and streaming (large file) modes.
  */
+
+import { streamFileLines, readFileSlice } from './stream-reader.js';
 
 // ── Section Group Definitions ────────────────────────────────────────────────
 
@@ -381,6 +385,195 @@ export function extractSectionContents(rawText, selectedSections, onProgress) {
     sectionContents.set(section.id, {
       section,
       content,
+    });
+  }
+
+  if (onProgress) {
+    onProgress(selectedSections.length, selectedSections.length, 'Done');
+  }
+
+  return { sectionContents };
+}
+
+// ── Streaming Variants (for large files) ─────────────────────────────────────
+
+/**
+ * Build section index by streaming the file line-by-line.
+ * Never loads the full file into memory — only scans for section markers.
+ * 
+ * @param {File} file
+ * @param {function} [onProgress] — (bytesRead, totalBytes)
+ * @returns {Promise<{ sections: object[], totalLines: number }>}
+ */
+export async function buildSectionIndexStreaming(file, onProgress) {
+  const sections = [];
+  let sectionCounter = 0;
+
+  const sectionStartRegex = /^------\s+(.+?)\s+------\s*$/;
+  const durationRegex = /^------\s+([\d.]+)s was the duration of '(.+?)'\s+------\s*$/;
+  const dumpOfServiceRegex = /^DUMP OF SERVICE\s+(?:(CRITICAL|HIGH)\s+)?(.+?):\s*$/;
+
+  // First pass: collect all markers
+  const markers = [];
+
+  const { totalLines } = await streamFileLines(file, {
+    onLine(line, lineNumber) {
+      const zeroIdx = lineNumber - 1; // Convert to 0-indexed for consistency with legacy
+
+      const durMatch = line.match(durationRegex);
+      if (durMatch) {
+        markers.push({ lineNumber: zeroIdx, type: 'duration', name: durMatch[2], duration: parseFloat(durMatch[1]) });
+        return;
+      }
+
+      const secMatch = line.match(sectionStartRegex);
+      if (secMatch) {
+        markers.push({ lineNumber: zeroIdx, type: 'section-start', name: secMatch[1] });
+        return;
+      }
+
+      const svcMatch = line.match(dumpOfServiceRegex);
+      if (svcMatch) {
+        const priority = svcMatch[1] || '';
+        const serviceName = svcMatch[2];
+        markers.push({
+          lineNumber: zeroIdx,
+          type: 'service-dump',
+          name: serviceName,
+          priority,
+          fullName: priority ? `${priority} ${serviceName}` : serviceName,
+        });
+      }
+    },
+    onProgress,
+  });
+
+  // Second pass: pair markers with their end (same logic as legacy)
+  for (let i = 0; i < markers.length; i++) {
+    const m = markers[i];
+    if (m.type === 'duration') continue;
+
+    let endLine;
+    if (i + 1 < markers.length) {
+      endLine = markers[i + 1].lineNumber - 1;
+    } else {
+      endLine = totalLines - 1;
+    }
+
+    const lineCount = endLine - m.lineNumber + 1;
+    if (lineCount < 2) continue;
+
+    let group, description, displayName;
+
+    if (m.type === 'section-start') {
+      const classified = classifySection(m.name);
+      group = classified.group;
+      description = classified.description;
+      displayName = m.name;
+    } else if (m.type === 'service-dump') {
+      const classified = classifyService(m.name, m.fullName);
+      group = classified.group;
+      description = `dumpsys ${m.name}`;
+      displayName = `Service: ${m.fullName}`;
+    }
+
+    sectionCounter++;
+    const id = `section-${String(sectionCounter).padStart(3, '0')}`;
+
+    sections.push({
+      id,
+      name: displayName,
+      rawName: m.name,
+      group,
+      startLine: m.lineNumber,
+      endLine: endLine,
+      lineCount,
+      icon: SECTION_GROUPS[group]?.icon || '📄',
+      description: description || displayName,
+      type: m.type,
+    });
+  }
+
+  // Add header section
+  if (markers.length > 0 && markers[0].lineNumber > 1) {
+    sections.unshift({
+      id: 'section-000',
+      name: 'Dumpstate Header',
+      rawName: 'header',
+      group: 'header',
+      startLine: 0,
+      endLine: markers[0].lineNumber - 1,
+      lineCount: markers[0].lineNumber,
+      icon: '🏷️',
+      description: 'Build info, device fingerprint, kernel version, uptime',
+      type: 'header',
+    });
+  }
+
+  return { sections, totalLines };
+}
+
+/**
+ * Extract section contents by streaming — only reads lines within selected sections.
+ * Skips all lines outside the selected ranges, keeping memory usage low.
+ * 
+ * @param {File} file
+ * @param {object[]} selectedSections
+ * @param {function} [onProgress] — (sectionIndex, totalSections, sectionName)
+ * @returns {Promise<{ sectionContents: Map<string, { section: object, content: string }> }>}
+ */
+export async function extractSectionContentsStreaming(file, selectedSections, onProgress) {
+  const sectionContents = new Map();
+
+  // Build a set of line ranges we need to capture
+  const ranges = selectedSections.map(s => ({
+    section: s,
+    startLine: s.startLine,
+    endLine: s.endLine,
+    lines: [],
+  }));
+
+  // Sort ranges by startLine for efficient scanning
+  ranges.sort((a, b) => a.startLine - b.startLine);
+
+  let rangeIndex = 0;
+  let lastProgressReport = -1;
+
+  await streamFileLines(file, {
+    onLine(line, lineNumber) {
+      const zeroIdx = lineNumber - 1;
+
+      // Skip if we've passed all ranges
+      if (rangeIndex >= ranges.length) return;
+
+      // Advance past ranges we've already passed
+      while (rangeIndex < ranges.length && zeroIdx > ranges[rangeIndex].endLine) {
+        rangeIndex++;
+      }
+      if (rangeIndex >= ranges.length) return;
+
+      // Check all overlapping ranges at current position
+      for (let r = rangeIndex; r < ranges.length; r++) {
+        if (zeroIdx < ranges[r].startLine) break; // No more ranges can match
+        if (zeroIdx >= ranges[r].startLine && zeroIdx <= ranges[r].endLine) {
+          ranges[r].lines.push(line);
+        }
+      }
+
+      // Report progress based on which section we're in
+      if (onProgress && rangeIndex !== lastProgressReport) {
+        lastProgressReport = rangeIndex;
+        const currentSection = ranges[Math.min(rangeIndex, ranges.length - 1)];
+        onProgress(rangeIndex, ranges.length, currentSection.section.name);
+      }
+    },
+  });
+
+  // Assemble results
+  for (const range of ranges) {
+    sectionContents.set(range.section.id, {
+      section: range.section,
+      content: range.lines.join('\n'),
     });
   }
 

@@ -3,7 +3,10 @@
  * 
  * Parses raw logcat text into structured entries per log-parsing-sop.md.
  * Supports Android logcat threadtime format AND bugreport section content.
+ * Supports both in-memory (legacy) and streaming (large file) modes.
  */
+
+import { streamFileLines } from './stream-reader.js';
 
 // Standard logcat threadtime format regex
 // Format: MM-DD HH:MM:SS.mmm  PID  TID PRIORITY TAG: MESSAGE
@@ -128,6 +131,8 @@ export function parseLogFile(rawText) {
  * @returns {{ entries: object[], totalLines: number, parsedLines: number, unparsedLines: number, sectionResults: object[] }}
  */
 export function parseBugreportSections(sectionContents) {
+  // Note: This function works on already-extracted section content (not the full file)
+  // so it doesn't need a streaming variant - the sections are loaded selectively.
   const allEntries = [];
   const sectionResults = [];
   let totalLines = 0;
@@ -216,5 +221,45 @@ export function parseBugreportSections(sectionContents) {
     parsedLines,
     unparsedLines,
     sectionResults,
+  };
+}
+
+// ── Streaming Variant (for large logcat files) ────────────────────────────
+
+/**
+ * Parse a logcat file by streaming it chunk-by-chunk.
+ * Avoids loading the entire file into memory.
+ * 
+ * @param {File} file
+ * @param {function} [onProgress] — (bytesRead, totalBytes)
+ * @returns {Promise<{ entries: object[], totalLines: number, parsedLines: number, unparsedLines: number }>}
+ */
+export async function parseLogFileStreaming(file, onProgress) {
+  const entries = [];
+  let parsedLines = 0;
+  let blankLines = 0;
+
+  const { totalLines } = await streamFileLines(file, {
+    onLine(line, lineNumber) {
+      const entry = parseLogLine(line, lineNumber);
+      if (entry === null) {
+        blankLines++;
+        return;
+      }
+      if (entry.priority !== '?') {
+        parsedLines++;
+      }
+      entries.push(entry);
+    },
+    onProgress,
+  });
+
+  const unparsedLines = totalLines - parsedLines - blankLines;
+
+  return {
+    entries,
+    totalLines,
+    parsedLines,
+    unparsedLines,
   };
 }

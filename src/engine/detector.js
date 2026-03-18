@@ -321,6 +321,12 @@ export function detectIssues(entries) {
   const processedLines = new Set(); // Track lines already claimed by an issue
   let issueCounter = 0;
 
+  // Build a lineNumber -> entry index for O(1) lookups (critical for large files)
+  const entryByLine = new Map();
+  for (const entry of entries) {
+    entryByLine.set(entry.lineNumber, entry);
+  }
+
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     if (processedLines.has(entry.lineNumber)) continue;
@@ -363,8 +369,8 @@ export function detectIssues(entries) {
       // Extract exception type if present
       const exceptionType = extractExceptionType(entry.message || entry.raw);
 
-      // Build description from related lines
-      const description = buildDescription(entries, relatedLines);
+      // Build description from related lines (using indexed lookup)
+      const description = buildDescription(entryByLine, relatedLines);
 
       const issue = {
         id: issueId,
@@ -468,11 +474,14 @@ function collectTimestampWindow(entries, triggerIndex, rule, relatedLines, proce
 
 /**
  * Build a concise description from the first few related lines.
+ * Uses a Map for O(1) lookups instead of Array.find() linear scans.
+ * @param {Map<number, object>} entryByLine - lineNumber -> entry map
+ * @param {number[]} relatedLines - line numbers
  */
-function buildDescription(entries, relatedLines) {
+function buildDescription(entryByLine, relatedLines) {
   const relevantEntries = relatedLines
     .slice(0, 5) // First 5 lines
-    .map((ln) => entries.find((e) => e.lineNumber === ln))
+    .map((ln) => entryByLine.get(ln))
     .filter(Boolean);
 
   return relevantEntries.map((e) => e.message || e.raw).join('\n');
